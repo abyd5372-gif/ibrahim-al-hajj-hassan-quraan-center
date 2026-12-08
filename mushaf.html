@@ -894,6 +894,97 @@ document.addEventListener('pointercancel',()=>{
 
 function getSvgUrl(pageNum){const p=String(pageNum).padStart(3,'0');return `https://raw.githubusercontent.com/mushafdatabase/MushafDatabase-Ligature-Based-SVG/main/SVG%20V1.01/${p}.svg`;}
 
+/* ================= تسريع تحميل صفحات المصحف =================
+   ١) المصدر الأول jsDelivr (أسرع ومضغوط)، وإن فشل نرجع تلقائياً لـ GitHub ونتذكر الفشل لمدة يوم
+   ٢) ذاكرة سريعة للصفحات المفتوحة في هذه الجلسة + تخزين دائم في ذاكرة الجوال (Cache API)
+   ٣) تحميل مسبق للصفحة التالية والسابقة في الخلفية */
+const MUSHAF_CACHE_NAME='mushaf-svg-v1';
+const MUSHAF_CACHE_MAX=80;                 // أقصى عدد صفحات محفوظة في الجوال (الأقدم يُحذف)
+const MUSHAF_MEM_MAX=12;                   // أقصى عدد صفحات في الذاكرة السريعة
+const mushafMem=new Map();                 // pageNum -> text
+const mushafInflight=new Map();            // pageNum -> Promise<text>
+
+function getSvgCdnUrl(pageNum){const p=String(pageNum).padStart(3,'0');return `https://cdn.jsdelivr.net/gh/mushafdatabase/MushafDatabase-Ligature-Based-SVG@main/SVG%20V1.01/${p}.svg`;}
+function cdnDisabled(){try{return Date.now()<Number(localStorage.getItem('mushafCdnOffUntil')||0);}catch(e){return false;}}
+function disableCdnForADay(){try{localStorage.setItem('mushafCdnOffUntil',String(Date.now()+24*3600*1000));}catch(e){}}
+
+function fetchTextWithTimeout(url,ms){
+    const ctrl=('AbortController' in window)?new AbortController():null;
+    const t=ctrl?setTimeout(()=>ctrl.abort(),ms):null;
+    return fetch(url,ctrl?{signal:ctrl.signal}:undefined).then(r=>{
+        if(t) clearTimeout(t);
+        if(!r.ok) throw new Error('HTTP '+r.status);
+        return r.text();
+    }).then(txt=>{
+        if(!txt||txt.indexOf('<svg')===-1) throw new Error('not svg');
+        return txt;
+    },err=>{if(t) clearTimeout(t);throw err;});
+}
+
+function rememberInMem(pageNum,txt){
+    mushafMem.delete(pageNum);mushafMem.set(pageNum,txt);
+    while(mushafMem.size>MUSHAF_MEM_MAX){mushafMem.delete(mushafMem.keys().next().value);}
+}
+
+async function readFromDeviceCache(pageNum){
+    try{
+        if(!('caches' in window)) return null;
+        const c=await caches.open(MUSHAF_CACHE_NAME);
+        const r=await c.match(getSvgUrl(pageNum));
+        return r?await r.text():null;
+    }catch(e){return null;}
+}
+
+async function saveToDeviceCache(pageNum,txt){
+    try{
+        if(!('caches' in window)) return;
+        const c=await caches.open(MUSHAF_CACHE_NAME);
+        const key=getSvgUrl(pageNum);
+        await c.delete(key);   // إعادة الإضافة تجعلها الأحدث في الترتيب
+        await c.put(key,new Response(txt,{headers:{'Content-Type':'image/svg+xml'}}));
+        const keys=await c.keys();
+        for(let i=0;i<keys.length-MUSHAF_CACHE_MAX;i++) await c.delete(keys[i]);
+    }catch(e){}
+}
+
+async function downloadPageSvg(pageNum){
+    if(!cdnDisabled()){
+        try{ return await fetchTextWithTimeout(getSvgCdnUrl(pageNum),9000); }
+        catch(e){ disableCdnForADay(); }
+    }
+    return await fetchTextWithTimeout(getSvgUrl(pageNum),30000);
+}
+
+function getPageSvgText(pageNum){
+    if(mushafMem.has(pageNum)){
+        const txt=mushafMem.get(pageNum);rememberInMem(pageNum,txt);
+        return Promise.resolve(txt);
+    }
+    if(mushafInflight.has(pageNum)) return mushafInflight.get(pageNum);
+    const p=(async()=>{
+        let txt=await readFromDeviceCache(pageNum);
+        if(!txt){
+            txt=await downloadPageSvg(pageNum);
+            saveToDeviceCache(pageNum,txt);
+        }
+        rememberInMem(pageNum,txt);
+        return txt;
+    })();
+    mushafInflight.set(pageNum,p);
+    p.then(()=>mushafInflight.delete(pageNum),()=>mushafInflight.delete(pageNum));
+    return p;
+}
+
+function prefetchNeighbourPages(pageNum){
+    const run=()=>{
+        [pageNum+1,pageNum-1,pageNum+2].forEach(n=>{
+            if(n>=1&&n<=totalPages&&!mushafMem.has(n)) getPageSvgText(n).catch(()=>{});
+        });
+    };
+    if('requestIdleCallback' in window) requestIdleCallback(run,{timeout:1200}); else setTimeout(run,400);
+}
+let mushafLoadToken=0;
+
 function loadPage(pageNum){
     try{localStorage.setItem('mushafLastPage', pageNum);}catch(e){}
     removeAyahHighlight();
@@ -916,7 +1007,9 @@ function loadPage(pageNum){
 
     const svgUrl=getSvgUrl(pageNum);
 
-    return fetch(svgUrl).then(r=>{if(!r.ok)throw new Error('تعذر جلب الصفحة.');return r.text();}).then(svgContent=>{
+    const myToken=++mushafLoadToken;
+    return getPageSvgText(pageNum).catch(()=>{throw new Error('تعذر جلب الصفحة.');}).then(svgContent=>{
+        if(myToken!==mushafLoadToken) return;   // المستخدم انتقل لصفحة أخرى أثناء التحميل
         let fixedSvg=svgContent.replace(/url\((['"]?)([^'")]+\.(?:ttf|woff2?|eot))\1\)/gi,(full,quote,relPath)=>{
             try{
                 const abs=new URL(relPath,svgUrl).href;
@@ -965,6 +1058,7 @@ function loadPage(pageNum){
         applyThemeToSvg();
 
         pageIndicator.innerText=`صفحة: ${pageNum}`;
+        prefetchNeighbourPages(pageNum);
         pageInput.value=pageNum;
         prevBtn.disabled=pageNum===1;
         nextBtn.disabled=pageNum===totalPages;
@@ -975,6 +1069,7 @@ function loadPage(pageNum){
         }
         if(document.getElementById('index-drawer').classList.contains('open')) renderIndexList();
     }).catch(err=>{
+        if(myToken!==mushafLoadToken) return;
         let lText = document.getElementById('loading-text');
         if(!lText){
             lText = document.createElement('p');

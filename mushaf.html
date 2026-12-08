@@ -957,6 +957,7 @@ function loadPage(pageNum){
         addSurahHeader(newSvg);
         adjustHeaderFooterSafely(newSvg,pageNum);
         optimizeViewBox(newSvg,pageNum);
+        spreadLinesToFill(newSvg,pageNum);
         requestAnimationFrame(()=>{
             lowerEntirePageOneMillimeter(newSvg);
             buildAyahHitAreas(newSvg);
@@ -1039,6 +1040,48 @@ function lowerEntirePageOneMillimeter(svg){
     if(!pc) return;
     pc.style.transformBox='fill-box';
     pc.style.transform=`${pc.style.transform||''} translateY(1mm)`.trim();
+}
+
+// توزيع المساحة الفارغة أسفل الصفحة على المسافات بين الأسطر، حتى تتباعد الآيات وتملأ الشاشة
+// دون تغيير حجم الخط، مع بقاء رقم الصفحة في أسفل الشاشة. الصفحتان ١ و٢ لهما تنسيق خاص فلا تُمسّان.
+function spreadLinesToFill(svg,pageNum){
+    try{
+        if(pageNum===1||pageNum===2) return;
+        const pi=svg.querySelector('#md-page-inner');if(!pi) return;
+        const rd=pi.getAttribute('data-rect');if(!rd) return;
+        const v=rd.split(',').map(Number);if(v.length!==4) return;
+        const lh=(v[3]-v[1])/15;
+        const vb=(svg.getAttribute('viewBox')||'').trim().split(/[\s,]+/).map(Number);
+        if(vb.length!==4||!vb[3]) return;
+        const ctm=svg.getScreenCTM();if(!ctm||!ctm.d) return;
+        // أسفل الصفحة الحالي على الشاشة، وأسفل الجزء المرئي من الشاشة
+        const pageBottomPx=ctm.d*(vb[1]+vb[3])+ctm.f;
+        const visibleBottomPx=Math.min(window.innerHeight||Infinity, svg.getBoundingClientRect().bottom);
+        let extra=(visibleBottomPx-pageBottomPx)/ctm.d - lh*0.25;   // هامش بسيط تحت رقم الصفحة
+        if(!isFinite(extra)||extra<=1) return;                        // لا توجد مساحة زائدة (مثلاً الوضع الأفقي)
+        extra=Math.min(extra, lh*0.5*15);                             // حد أعلى حتى لا تتفكك الصفحة على الشاشات الطويلة جداً
+        const gap=extra/15;                                           // ١٤ فراغاً بين الأسطر + فراغ واحد قبل رقم الصفحة
+        // الـ viewBox وأعلى الصفحة يبقيان كما هما تماماً؛ ننقل الأسطر للأسفل فقط داخل المساحة الفارغة
+
+        let pendingDeco=[];
+        Array.from(pi.children).forEach(node=>{
+            const m=/^md-line-(\d+)$/.exec(node.id||'');
+            if(!m){ if((node.id||'').startsWith('surah-header-decoration')) pendingDeco.push(node); return; }
+            const dy=(Number(m[1])-1)*gap;
+            node.setAttribute('transform',`translate(0 ${dy})`);
+            pendingDeco.forEach(d=>d.setAttribute('transform',`translate(0 ${dy})`));
+            pendingDeco=[];
+        });
+
+        // رقم الصفحة: ننزله بمقدار المساحة كاملة بعد أن يطبق adjustHeaderFooterSafely تعديله عليه
+        requestAnimationFrame(()=>{
+            const pn=svg.querySelector('#md-non-quranic-page-number');
+            if(!pn) return;
+            pn.style.transformBox='fill-box';
+            if(!pn.style.transformOrigin) pn.style.transformOrigin='center';
+            pn.style.transform=`translate(0px, ${extra}px) ${pn.style.transform||''}`.trim();
+        });
+    }catch(e){}
 }
 
 function optimizeViewBox(svg,pageNum){
